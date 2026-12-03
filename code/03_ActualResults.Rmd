@@ -29,6 +29,8 @@ library(here)
 library(showtext)
 # devtools::install_github("petersonR/bestNormalize", dependencies = TRUE)
 library(bestNormalize)
+library(rlang)
+library(ggrepel)
 
 
 # Set up global font family for plots
@@ -62,48 +64,504 @@ artis_cons_proj <- read_parquet("../output/consumption_catch_proj_gap_filled/3_s
 
 # Results
 
-## Geographic sourcing contribution to vulnerability
-
-### Proportion of each countries' exposure from foreign / domestic sources
+## Climate vulnerability
 
 ```{r}
-total_consumption_exp <- read_csv("../output/e_s_ac/3_species/e_s_ac_total_portfolio_weighted_diagonal_gapfill.csv") %>%
-  filter(scenario == "ssp126") %>%
-  select(consumer_iso3c, total_exp = delta_cons_weight)
+# Read in climate vulnerability dataset data
+vuln_df <- read_csv("../output/vulnerability/3_species/vuln_total_portfolio_weighted_diagonal_gapfill.csv") %>%
+  filter(!is.na(ac))
 
-foreign_consumption_exp <- read_csv("../output/e_s_ac/3_species/e_s_ac_foreign_portfolio_weighted_diagonal_gapfill.csv") %>%
-  filter(scenario == "ssp126") %>%
-  select(consumer_iso3c, foreign_exp = delta_cons_weight)
+# To plot climate vulnerability, we are creating a discrete color scale:
+# Low, low-medium, medium, medium-high, and high
+# Get quantiles to set up discrete color scale
+vuln_quantiles <- quantile(
+  vuln_df$vuln %>% na.omit(),
+  probs = seq(from = 0, to = 1, length.out = 6))
+
+vuln_quantiles <- vuln_quantiles[-c(1, length(vuln_quantiles))]
 
 
-# Calculate the percentage that foreign consumption contributes to the total exposure
-total_consumption_exp %>%
-  left_join(foreign_consumption_exp, by = c("consumer_iso3c")) %>%
-  mutate(domestic_exp = total_exp - foreign_exp) %>%
-  mutate(across(c(total_exp, foreign_exp, domestic_exp), ~ round(.,2))) %>%
-  mutate(foreign_prop_conitrubtion = (abs(foreign_exp) / (abs(foreign_exp) + abs(domestic_exp)))) %>%
-  create_map(fill = "foreign_prop_conitrubtion", country.col.name = "consumer_iso3c")
-  
-  # Calculate exposure from domestic sources
-  mutate(domestic_prop_change = total_exp * 2 - pct_change.y,
-         foreign_prop_change = pct_change.y) %>% 
-  # Calculate the proportion contribution of the foreign exposure to the total exposure
-  mutate(foreign_prop_contribution = (abs(foreign_prop_change) / (abs(foreign_prop_change) + abs(domestic_prop_change))),
-         foreign_prop_contribution = round(foreign_prop_contribution, 1)) %>%
-  select(consumer_iso3c, foreign_prop_contribution)
+vuln_levels <- c(
+  "Low",
+  "Low-moderate",
+  "Moderate",
+  "Moderate-high",
+  "High"
+)
+
+vuln_colors <- c(
+  "Low"         = "#FFFFB2",
+  "Low-moderate"  = "#FECC5C",
+  "Moderate"      = "#FD8D3C",
+  "Moderate-high" = "#F03B20",
+  "High"        = "#BD0026"
+)
+
+vuln_df %>%
+  mutate(vuln_discrete = case_when(
+
+    vuln <= vuln_quantiles[1] ~ "Low",
+    vuln > vuln_quantiles[1] &
+      vuln <= vuln_quantiles[2] ~ "Low-moderate",
+    vuln > vuln_quantiles[2] &
+      vuln <= vuln_quantiles[3] ~ "Moderate",
+    vuln > vuln_quantiles[3] &
+      vuln <= vuln_quantiles[4] ~ "Moderate-high",
+    vuln > vuln_quantiles[4] ~ "High"
+
+  ),
+  vuln_discrete = factor(
+    vuln_discrete, levels = c("Low",
+                          "Low-moderate",
+                          "Moderate",
+                          "Moderate-high",
+                          "High")
+  )) %>%
+  create_map(fill = "vuln_discrete", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+  scale_fill_manual(values = vuln_colors, name = "Climate vulnerability level",
+                    breaks   = vuln_levels)
+
+hist(vuln_df$ac)
 ```
 
-
-### Find the total exposure of each trade flow
+## Potential onset vulnerability
 
 ```{r}
+# Read once, split into the two groups
+vuln_raw <- read_csv("../output/vulnerability/3_species/vuln_total_portfolio_weighted_diagonal_gapfill.csv")
+
+levels5 <- c("Low", "Low-moderate", "Moderate", "Moderate-high", "High")
+
+vuln_colors <- c("Low" = "#FFFFB2", "Low-moderate" = "#FECC5C", "Moderate" = "#FD8D3C",
+                 "Moderate-high" = "#F03B20", "High" = "#BD0026")
+
+onset_colors <- c("Low" = "#F2F0F7", "Low-moderate" = "#CBC9E2", "Moderate" = "#9E9AC8",
+                  "Moderate-high" = "#756BB1", "High" = "#54278F")
+
+# Classify a data frame into 5 quantile classes and tag with a group label
+classify <- function(df, group_label) {
+  q <- quantile(df$vuln, probs = seq(0, 1, length.out = 6), na.rm = TRUE)[2:5]
+  df %>%
+    mutate(
+      level = cut(vuln, breaks = c(-Inf, q, Inf), labels = levels5, right = TRUE),
+      class = paste0(group_label, ": ", level)
+    )
+}
+
+vuln_df  <- vuln_raw %>% filter(!is.na(ac)) %>% classify("Climate vulnerability")
+onset_df <- vuln_raw %>% filter(is.na(ac) & !is.na(vuln)) %>% classify("Potential onset")
+
+
+# Draw a horizontal legend as its own plot: title on top, swatches, labels below
+make_legend <- function(colors, title) {
+  df <- data.frame(
+    level = factor(names(colors), levels = names(colors)),
+    x     = seq_along(colors)
+  )
+  
+  ggplot(df, aes(x = x, y = 1, fill = level)) +
+    geom_tile(width = 0.95, height = 0.5, color = "grey40", linewidth = 0.3) +
+    geom_text(aes(y = 0.65, label = level), size = 3, vjust = 1) +
+    annotate("text", x = mean(df$x), y = 1.45, label = title,
+             fontface = "bold", size = 3.5) +
+    scale_fill_manual(values = colors, guide = "none") +
+    scale_y_continuous(limits = c(0.4, 1.6)) +
+    scale_x_continuous(limits = c(0.4, length(colors) + 0.6)) +
+    theme_void()
+}
+
+leg_vuln  <- make_legend(vuln_colors,  "Climate vulnerability level")
+leg_onset <- make_legend(onset_colors, "Potential onset vulnerability")
+
+# Combined factor and a single named color vector
+class_levels <- c(paste0("Climate vulnerability: ", levels5),
+                  paste0("Potential onset: ", levels5))
+
+all_colors <- setNames(c(vuln_colors, onset_colors), class_levels)
+
+# Map with its built-in legend suppressed
+map_plot <- bind_rows(vuln_df, onset_df) %>%
+  mutate(class = factor(class, levels = class_levels)) %>%
+  create_map(fill = "class", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+  scale_fill_manual(values = all_colors, breaks = class_levels, drop = FALSE, guide = "none") +
+  theme(legend.position = "none")
+
+legends <- plot_grid(leg_vuln, leg_onset, nrow = 1)
+
+final_plot <- plot_grid(map_plot, legends, ncol = 1, rel_heights = c(1, 0.15))
+final_plot
+```
+
+## Geographic sourcing contribution to vulnerability
+
+### Consumption exposure
+
+#### Per capita "change"
+
+```{r}
+# 1. Plot w/ continuous color palette
+
+# Calculate & map consumption exposure
+consumption_exposure <- artis_cons_proj %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
+  group_by(consumer_iso3c) %>%
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg)
+
+consumption_exposure %>%
+  create_map(fill = "magnit_clim_impact_on_cons", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+  labs(fill = "Magnitude of climate impact on consumption") +
+  scale_fill_gradient2(low = "red", mid = "white", high = "blue")
+
+# 2. plot with discrete color palette
+  exposure_quantiles <- quantile(
+    consumption_exposure$magnit_clim_impact_on_cons %>% na.omit(),
+    probs = seq(from = 0, to = 1, length.out = 6))
+  
+  exposure_quantiles <- exposure_quantiles[-c(1, length(exposure_quantiles))]
+  
+  
+  exposure_levels <- c(
+    "Low",
+    "Low-moderate",
+    "Moderate",
+    "Moderate-high",
+    "High"
+  )
+  
+  exposure_palette <- RColorBrewer::brewer.pal(name ="Reds", n = 5)
+  exposure_colors <- c(
+    "Low"         = exposure_palette[1],
+    "Low-moderate"  = exposure_palette[2],
+    "Moderate"      = exposure_palette[3],
+    "Moderate-high" = exposure_palette[4],
+    "High"        = exposure_palette[5]
+  )
+  
+  consumption_exposure %>%
+      mutate(exposure_discrete = case_when(
+  
+      magnit_clim_impact_on_cons <= exposure_quantiles[1] ~ "High",
+      magnit_clim_impact_on_cons > exposure_quantiles[1] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[2] ~ "Moderate-high",
+      magnit_clim_impact_on_cons > exposure_quantiles[2] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[3] ~ "Moderate",
+      magnit_clim_impact_on_cons > exposure_quantiles[3] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[4] ~ "Low-moderate",
+      magnit_clim_impact_on_cons > exposure_quantiles[4] ~ "Low"
+  
+    ),
+    exposure_discrete = factor(
+      exposure_discrete, levels = c("Low",
+                            "Low-moderate",
+                            "Moderate",
+                            "Moderate-high",
+                            "High")
+    )) %>%
+    create_map(fill = "exposure_discrete", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+    scale_fill_manual(values = exposure_colors, name = "Climate exposure level",
+                      breaks   = exposure_levels)
+
+```
+
+#### Percentage "change"
+
+```{r}
+# 1. Plot with continuous color scale
+consumption_exposure <- artis_cons_proj %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
+  group_by(consumer_iso3c) %>%
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg,
+         pct_chg = (climate_affected_cons - consumption_percap_live_kg) / consumption_percap_live_kg)
+
+consumption_exposure %>%
+  create_map("pct_chg", "consumer_iso3c", color.scale = FALSE) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "blue") +
+  labs(fill = "\"Percentage change in consumption\"")
+
+# 2. Plot with discrete color scale
+  exposure_quantiles <- quantile(
+    consumption_exposure$pct_chg %>% na.omit(),
+    probs = seq(from = 0, to = 1, length.out = 6))
+  
+  exposure_quantiles <- exposure_quantiles[-c(1, length(exposure_quantiles))]
+  
+  
+  exposure_levels <- c(
+    "Low",
+    "Low-moderate",
+    "Moderate",
+    "Moderate-high",
+    "High"
+  )
+  
+  exposure_palette <- RColorBrewer::brewer.pal(name ="Reds", n = 5)
+  exposure_colors <- c(
+    "Low"         = exposure_palette[1],
+    "Low-moderate"  = exposure_palette[2],
+    "Moderate"      = exposure_palette[3],
+    "Moderate-high" = exposure_palette[4],
+    "High"        = exposure_palette[5]
+  )
+  
+  consumption_exposure %>%
+      mutate(exposure_discrete = case_when(
+  
+      pct_chg <= exposure_quantiles[1] ~ "High",
+      pct_chg > exposure_quantiles[1] &
+        pct_chg <= exposure_quantiles[2] ~ "Moderate-high",
+      pct_chg > exposure_quantiles[2] &
+        pct_chg <= exposure_quantiles[3] ~ "Moderate",
+      pct_chg > exposure_quantiles[3] &
+        pct_chg <= exposure_quantiles[4] ~ "Low-moderate",
+      pct_chg > exposure_quantiles[4] ~ "Low"
+  
+    ),
+    exposure_discrete = factor(
+      exposure_discrete, levels = c("Low",
+                            "Low-moderate",
+                            "Moderate",
+                            "Moderate-high",
+                            "High")
+    )) %>%
+    create_map(fill = "exposure_discrete", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+    scale_fill_manual(values = exposure_colors, name = "Climate exposure level",
+                      breaks   = exposure_levels)
+```
+
+### EEZ exposure
+
+### Per capita "change"
+
+```{r}
+# Calculate the EEZ exposure in units of per capita "change"
+eez_exp <- artis_cons_proj %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
+  group_by(eez_iso3c) %>%
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg,
+         pct_chg = (climate_affected_cons - consumption_percap_live_kg) / consumption_percap_live_kg)
+
+eez_exp %>%
+  create_map("magnit_clim_impact_on_cons", "eez_iso3c", color.scale = FALSE) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "blue") +
+  labs(fill = "\"Change in consumption\"")
+
+
+  # 2. Plot with discrete color scale
+  exposure_quantiles <- quantile(
+    eez_exp$magnit_clim_impact_on_cons %>% na.omit(),
+    probs = seq(from = 0, to = 1, length.out = 6))
+  
+  exposure_quantiles <- exposure_quantiles[-c(1, length(exposure_quantiles))]
+  
+  
+  exposure_levels <- c(
+    "Low climate exposure",
+    "Low-moderate climate exposure",
+    "Moderate climate exposure",
+    "Moderate-high climate exposure",
+    "High climate exposure"
+  )
+  
+  exposure_palette <- RColorBrewer::brewer.pal(name ="Reds", n = 5)
+  exposure_colors <- c(
+    "Low climate exposure"         = exposure_palette[1],
+    "Low-moderate climate exposure"  = exposure_palette[2],
+    "Moderate climate exposure"      = exposure_palette[3],
+    "Moderate-high climate exposure" = exposure_palette[4],
+    "High climate exposure"        = exposure_palette[5]
+  )
+  
+  eez_exp %>%
+      mutate(exposure_discrete = case_when(
+  
+      magnit_clim_impact_on_cons <= exposure_quantiles[1] ~ "High climate exposure",
+      magnit_clim_impact_on_cons > exposure_quantiles[1] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[2] ~ "Moderate-high climate exposure",
+      magnit_clim_impact_on_cons > exposure_quantiles[2] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[3] ~ "Moderate climate exposure",
+      magnit_clim_impact_on_cons > exposure_quantiles[3] &
+        magnit_clim_impact_on_cons <= exposure_quantiles[4] ~ "Low-moderate climate exposure",
+      magnit_clim_impact_on_cons > exposure_quantiles[4] ~ "Low climate exposure"
+  
+    ),
+    exposure_discrete = factor(
+      exposure_discrete, levels = c("Low climate exposure",
+                            "Low-moderate climate exposure",
+                            "Moderate climate exposure",
+                            "Moderate-high climate exposure",
+                            "High climate exposure")
+    )) %>%
+    create_map(fill = "exposure_discrete", country.col.name = "eez_iso3c", color.scale = FALSE) +
+    scale_fill_manual(values = exposure_colors, name = "Climate exposure level",
+                      breaks   = exposure_levels)
+
+```
+
+#### Percentage change
+
+```{r}
+# Calculate the EEZ exposure in units of percentage "change"
+artis_cons_proj %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
+  group_by(eez_iso3c) %>%
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg,
+         pct_chg = (climate_affected_cons - consumption_percap_live_kg) / consumption_percap_live_kg) %>%
+  create_map("pct_chg", "eez_iso3c", color.scale = FALSE) +
+  scale_fill_gradient2(low = "red", mid = "white", high = "blue") +
+  labs(fill = "\"Percentage change in consumption\"")
+```
+
+##### Look into why we're seeing what we're seeing
+
+```{r fixit delete}
+# Get catch projections by EEZ / sciname combination
+catch_projs <- artis_cons_proj %>%
+  distinct(eez_iso3c, sciname_hs_modified, ssp126, gapfill_level, gapfill_method)
+
 artis_cons_proj %>%
   mutate(ssp126 = (ssp126/100)) %>%
   mutate(cons_exp = consumption_percap_live_kg * ssp126) %>%
+  group_by(eez_iso3c, sciname_hs_modified) %>%
+  summarize(cons_exp = sum(cons_exp), consumption_percap_live_kg = sum(consumption_percap_live_kg)) %>%
+  arrange(cons_exp) %>%
+  left_join(catch_projs, by = c("eez_iso3c", "sciname_hs_modified")) %>%
+  rename(catch_proj_pct = ssp126, chg_cons = cons_exp, present_consumption = consumption_percap_live_kg) %>%
+  relocate(present_consumption, .before = "chg_cons") %>%
+  relocate(catch_proj_pct, .before = "chg_cons")
+```
+
+### Proportion of each countries' exposure from foreign sources
+
+```{r}
+# 1. Plot Nations' foreign % contribution to their exposure
+
+# Read in nations' total consumption exposure
+total_consumption_exp <- artis_cons_proj %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
   group_by(consumer_iso3c) %>%
-  summarize(cons_exp = sum(cons_exp) * -1) %>%
-  create_map(fill = "cons_exp", country.col.name = "consumer_iso3c", color.scale = FALSE) +
-  scale_fill_viridis_c(option = "plasma")
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(total_magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg) %>%
+  select(consumer_iso3c, total_magnit_clim_impact_on_cons)
+
+# Read in nations' foreign consumption exposure
+foreign_consumption_exp <- artis_cons_proj %>%
+  filter(consumer_iso3c != producer_iso3c) %>%
+  mutate(ssp126 = 1 + (ssp126/100)) %>%
+  mutate(climate_affected_cons = consumption_percap_live_kg * ssp126) %>%
+  group_by(consumer_iso3c) %>%
+  # Sum values for each country
+  summarise(
+    consumption_percap_live_kg = sum(consumption_percap_live_kg),
+    climate_affected_cons = sum(climate_affected_cons)
+  ) %>%
+  # Calculate the magnitude of climate impact on present consumption
+  mutate(foreign_magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg) %>%
+  select(consumer_iso3c, foreign_magnit_clim_impact_on_cons)
+
+# Calculate the percentage that foreign consumption contributes to the total exposure
+# To do this, we first find the total magnitude of exposure contributions from both
+# foreign and domestic sources and then divide the foreign contribution by this total.
+foreign_prop_contrib_to_exp <- total_consumption_exp %>%
+  left_join(foreign_consumption_exp, by = c("consumer_iso3c")) %>%
+  # Calculate foreign impact on climate exposure
+  mutate(domestic_magnit_clim_impact_on_cons = total_magnit_clim_impact_on_cons - foreign_magnit_clim_impact_on_cons) %>%
+  mutate(for_prop_ctr_exp = abs(foreign_magnit_clim_impact_on_cons) / (abs(domestic_magnit_clim_impact_on_cons) + abs(foreign_magnit_clim_impact_on_cons)))
+
+# Create plot
+foreign_prop_contrib_to_exp %>%
+  create_map(fill = "for_prop_ctr_exp", country.col.name = "consumer_iso3c", color.scale = FALSE) +
+  scale_fill_viridis_c(option = "plasma", na.value = "gray90", labels = scales::label_percent()) +
+  labs(fill = "Foreign source percentage contribution to exposure")
+
+# 2. Plot nations' foreign % contribution to their exposure against the % of
+# of their consumption that is foreign-sourced
+
+## Calculate nations' total consumption amount
+domestic_foreign_consumption <- artis_cons_proj %>%
+  group_by(consumer_iso3c) %>%
+  summarize(tot_cons = sum(consumption_percap_live_kg))
+
+## Calculate nations' foreign consumption amount
+foreign_consumption <- artis_cons_proj %>%
+  filter(consumer_iso3c != producer_iso3c) %>%
+  group_by(consumer_iso3c) %>%
+  summarize(for_cons = sum(consumption_percap_live_kg))
+
+foreign_prop_contrib_to_cons <- left_join(
+  domestic_foreign_consumption,
+  foreign_consumption,
+  by = c("consumer_iso3c")
+) %>%
+  mutate(for_prop_ctr_cons = for_cons / tot_cons) %>%
+  select(consumer_iso3c, for_prop_ctr_cons)
+  
+# Plot % foreign contribution to exposure X % foreign contribution to consumption
+left_join(
+  foreign_prop_contrib_to_exp,
+  foreign_prop_contrib_to_cons,
+  by = "consumer_iso3c"
+) %>%
+  add_region(col = "consumer_iso3c", region.col.name = "region") %>%
+  mutate(
+    diff = for_prop_ctr_exp - for_prop_ctr_cons,
+    z    = (diff - mean(diff, na.rm = TRUE)) / sd(diff, na.rm = TRUE),
+    label = ifelse(abs(z) > 1.2, consumer_iso3c, NA_character_)
+  ) %>%
+ggplot(aes(x = for_prop_ctr_cons, y = for_prop_ctr_exp)) +
+  geom_point() +
+  facet_wrap(~ region) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", alpha = 0.4) +
+  geom_text_repel(
+    aes(label = label),
+    size               = 5,
+    min.segment.length = 0.2,
+    segment.size       = 0.75,
+    segment.color      = "grey60",
+    show.legend        = FALSE,
+    family             = family,
+    na.rm              = TRUE
+  ) +
+  scale_x_continuous(labels = label_percent()) +
+  scale_y_continuous(labels = label_percent()) +
+  labs(x = "Foreign source percentage contribution to marine capture consumption",
+       y = "Foreign-source percentage contribution\nto marine capture climate exposure") +
+  theme(axis.title = element_text(size = 20, lineheight = 0.5),
+        strip.text = element_text(size = 17),
+        axis.text = element_text(size = 14))
 ```
 
 ### Find which trade flows are the most highly exposed
