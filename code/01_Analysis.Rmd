@@ -270,6 +270,97 @@ build_exposure <- function(dir, portfolio, gap_filling_method, averaging_type, c
       mcp_sovereign_corrected,
       by = c("sciname_hs_modified" = "taxon_name", "eez_iso3c")) %>%
     mutate(fill_type = NA_character_) # For gap filling
+  
+  # There are taxa in ARTIS consumption with missing higher level taxa
+  # naming for thier corresponding genus, family, order, class, phylum,
+  # or kingdom. Here, we will fill that in using the worms database
+  
+  # FIXIT: Need to create directory for both this and fishbase so taht new users
+  # who dont already have the directory created will not get an error when saving to RDS
+  if (!file.exists("../data/exposure/worms_taxa_corrections/worms_corrections.rds")) {
+    
+    # Find taxa that are missing from ARTIS consumption
+    missing_taxa <- consumption_mcp %>%
+    filter(is.na(genus),
+           is.na(family),
+           is.na(order),
+           is.na(class),
+           is.na(phylum),
+           is.na(kingdom)) %>%
+    distinct(sciname_hs_modified) %>%
+    pull(sciname_hs_modified)
+
+  # Access and acquire taxa information from the WoRMS database
+  get_ranks <- function(nm) {
+    # WoRMS expects a capitalised first letter
+    id <- tryCatch(
+      wm_name2id(str_to_sentence(nm)),
+      error = function(e) { message("ID lookup failed for '", nm, "': ", conditionMessage(e)); NA_integer_ }
+    )
+    if (is.na(id)) return(tibble(sciname_hs_modified = nm))
+  
+    cl <- tryCatch(
+      wm_classification(id),
+      error = function(e) { message("Classification failed for '", nm, "': ", conditionMessage(e)); NULL }
+    )
+    if (is.null(cl)) return(tibble(sciname_hs_modified = nm))
+  
+    Sys.sleep(0.3)  # be polite to the API
+  
+    cl %>%
+      mutate(rank = tolower(rank)) %>%
+      filter(rank %in% c("kingdom", "phylum", "class", "order", "family", "genus")) %>%
+      select(rank, scientificname) %>%
+      pivot_wider(names_from = rank, values_from = scientificname) %>%
+      mutate(sciname_hs_modified = nm, .before = 1)
+  }
+
+  worms_corrections <- map_dfr(missing_taxa, get_ranks) %>%
+    mutate(across(-sciname_hs_modified, tolower))
+  
+  # Manually add information for species which WoRMS did not cover
+  worms_corrections_man <- worms_corrections %>%
+    mutate(genus = case_when(sciname_hs_modified == "charybdis feriatus" ~ "charybdis",
+                             sciname_hs_modified == "cancer antennarius" ~ "cancer",
+                             TRUE ~ genus),
+           family = case_when(sciname_hs_modified == "charybdis feriatus" ~ "portunidae",
+                             sciname_hs_modified == "cancer antennarius" ~ "cancridae",
+                             TRUE ~ family),
+           order = case_when(sciname_hs_modified == "charybdis feriatus" ~ "decapoda",
+                             sciname_hs_modified == "cancer antennarius" ~ "decapoda",
+                             TRUE ~ order),
+           class = case_when(sciname_hs_modified == "charybdis feriatus" ~ "malacostraca",
+                             sciname_hs_modified == "cancer antennarius" ~ "malacostraca",
+                             TRUE ~ class),
+           phylum = case_when(sciname_hs_modified == "charybdis feriatus" ~ "arthropoda",
+                             sciname_hs_modified == "cancer antennarius" ~ "arthropoda",
+                             TRUE ~ phylum),
+           kingdom = case_when(sciname_hs_modified == "charybdis feriatus" ~ "animalia",
+                             sciname_hs_modified == "cancer antennarius" ~ "animalia",
+                             TRUE ~ kingdom))
+   
+  saveRDS(worms_corrections_man, "../data/exposure/worms_taxa_corrections/worms_corrections.rds")
+  worms_corrections <- readRDS("../data/exposure/worms_taxa_corrections/worms_corrections.rds")
+   
+  } else {
+    
+    worms_corrections <- readRDS("../data/exposure/worms_taxa_corrections/worms_corrections.rds")
+    
+  }
+
+  # Add the worms names into the missing species in ARTIS consumption
+  consumption_mcp <- consumption_mcp %>%
+    left_join(worms_corrections, by = "sciname_hs_modified", suffix = c("", ".worms")) %>%
+    mutate(
+      genus   = coalesce(genus,   genus.worms),
+      family  = coalesce(family,  family.worms),
+      order   = coalesce(order,   order.worms),
+      class   = coalesce(class,   class.worms),
+      phylum  = coalesce(phylum,  phylum.worms),
+      kingdom = coalesce(kingdom, kingdom.worms)
+      ) %>%
+  select(-ends_with(".worms"))
+  
     
   # Fill in missing catch projection values
   # There are two steps to accomplishing this:
@@ -339,7 +430,7 @@ build_exposure <- function(dir, portfolio, gap_filling_method, averaging_type, c
       )
       
       # Fit final data frame with type of averaging used
-      cons_filled <- consumption_gap_agg %>%
+      cons_catch_proj_filled <- consumption_gap_agg %>%
         mutate(
           fill_type = case_when(
             is.na(fill_type) ~ "average",
@@ -351,12 +442,12 @@ build_exposure <- function(dir, portfolio, gap_filling_method, averaging_type, c
   
   if (gap_filling_method != "none" & file.exists(out_path)) {
     
-    cons_filled <- read_parquet(out_path)
+    cons_catch_proj_filled <- read_parquet(out_path)
     
   }
 
-  # Add taxa levels to data
-  interpolated <- cons_filled %>%
+  # Add taxa levels to catch projection-filled consumption data
+  cons_catch_proj_filled_taxa <- cons_catch_proj_filled %>%
     mutate(
       taxa_level = case_when(
         sciname_hs_modified == kingdom    ~ "kingdom",
@@ -376,82 +467,77 @@ build_exposure <- function(dir, portfolio, gap_filling_method, averaging_type, c
       )
     )
 
-# Save interpolated consumption data if gap-filling was performed
-if (gap_filling_method != "none") {
-  
-  out_dir <- if (gap_filling_method == "bayesian") {
-    paste0(
-      "../output/consumption_catch_proj_gap_filled/bayesian/",
-      assumed_sd,
-      "_sd/"
-    )
-  } else {
-    paste0(
-      "../output/consumption_catch_proj_gap_filled/",
-      num_species,
-      "_species/"
-    )
-  }
-  
-  # Create output directory if it doesn't exist
-  if (!dir.exists(out_dir)) {
-    dir.create(out_dir, recursive = TRUE)
-  }
-  
-  # Construct output file path
-  out_path <- paste0(
-    out_dir,
-    "consumption_",
-    portfolio, "_",
-    averaging_type, "_",
-    gap_filling_method,
-    "_gapfill.parquet"
-  )
-  
-  # Write only if the file doesn't already exist
-  if (!file.exists(out_path)) {
-    write_parquet(interpolated, out_path)
-    cat("✅ Gap-filled consumption data saved to:", out_path, "\n")
-  } else {
-    cat("📄 Gap-filled consumption file already exists. Skipping write:", out_path, "\n")
-  }
-}
-  
-  # Pivot to longer
-  future_long <- interpolated %>%
-    pivot_longer(c(ssp126, ssp585), names_to = "scenario", values_to = "future_change_catch")
-
-  # Convert catch projection values in a value that can multiply to consumption
-  # weight to get the projected change in consumption.
-  stock_pre <- if (portfolio == "foreign_portfolio") {
-    future_long %>%
-      filter(
-        consumer_iso3c != producer_iso3c,
-        !is.na(consumption_percap_live_kg),
-        !is.na(future_change_catch)
-      ) %>%
-      mutate(future_change_catch = 1 + (future_change_catch / 100))
-  } else {
-    future_long %>%
-      filter(!is.na(consumption_percap_live_kg), !is.na(future_change_catch)) %>%
-      mutate(future_change_catch = 1 + (future_change_catch / 100))
-  }
-
-  
-  # For each consuming country, calculate how much their current per capita
-  # aquatic food consumption is projected to increase or decrease in the future
-  exposure <- stock_pre %>%
-    mutate(future_consumption_weight = consumption_percap_live_kg * future_change_catch) %>%
-    group_by(consumer_iso3c, scenario) %>% 
-    # summarise(
-    #   future_consumption_weight = sum(future_consumption_weight),
-    #   present_consumption_weight   = sum(consumption_percap_live_kg)
-    # ) %>%
-    mutate(
-      pct_change =
-        100 * ((future_consumption_weight - present_consumption_weight) / present_consumption_weight)
+  # Save future catch projection-filled consumption data if gap-filling was performed
+  if (gap_filling_method != "none") {
+    
+    out_dir <- if (gap_filling_method == "bayesian") {
+      paste0(
+        "../output/consumption_catch_proj_gap_filled/bayesian/",
+        assumed_sd,
+        "_sd/"
       )
-    mutate(delta_cons_weight = future_consumption_weight - present_consumption_weight)
+    } else {
+      paste0(
+        "../output/consumption_catch_proj_gap_filled/",
+        num_species,
+        "_species/"
+      )
+    }
+    
+    # Create output directory if it doesn't exist
+    if (!dir.exists(out_dir)) {
+      dir.create(out_dir, recursive = TRUE)
+    }
+    
+    # Construct output file path
+    out_path <- paste0(
+      out_dir,
+      "consumption_",
+      portfolio, "_",
+      averaging_type, "_",
+      gap_filling_method,
+      "_gapfill.parquet"
+    )
+    
+    # Write only if the file doesn't already exist
+    if (!file.exists(out_path)) {
+      write_parquet(cons_catch_proj_filled_taxa, out_path)
+      cat("✅ Gap-filled consumption data saved to:", out_path, "\n")
+    } else {
+      cat("📄 Gap-filled consumption file already exists. Skipping write:", out_path, "\n")
+    }
+  }
+  
+  # Pivot to longer and convert catch projection percentage to a proportion
+  cons_catch_proj_prop <- cons_catch_proj_filled_taxa %>%
+    pivot_longer(c(ssp126, ssp585), names_to = "scenario", values_to = "future_catch_proj") %>%
+    mutate(future_catch_proj = 1 + (future_catch_proj / 100))
+
+  # For each consuming country, calculate the magnitude of climate impact on present consumption
+  consumption_impact <- cons_catch_proj_prop %>%
+  {if (portfolio == "foreign_portfolio") filter(., consumer_iso3c != producer_iso3c) else .} %>%
+    # Calculate how much consumption is affected as a result of climate change
+    mutate(climate_affected_cons = consumption_percap_live_kg * future_catch_proj) %>%
+    group_by(consumer_iso3c, scenario) %>%
+    # Sum values for each country
+    summarise(
+      consumption_percap_live_kg = sum(consumption_percap_live_kg),
+      climate_affected_cons = sum(climate_affected_cons)
+    ) %>%
+    # Calculate the magnitude of climate impact on present consumption
+    mutate(magnit_clim_impact_on_cons = climate_affected_cons - consumption_percap_live_kg) %>%
+    ungroup()
+  
+  # Derive exposure. Exposure is an index between 0 and 1.
+  exposure <- consumption_impact %>%
+  mutate(
+      exp =
+        (magnit_clim_impact_on_cons - min(magnit_clim_impact_on_cons, na.rm = TRUE) ) /
+        (max(magnit_clim_impact_on_cons, na.rm = TRUE) - min(magnit_clim_impact_on_cons,
+                                              na.rm = TRUE)),
+      exp = -exp + 1
+      ) %>%
+    select(consumer_iso3c, exp, scenario)
   
   # Return exposure dataset
   return(exposure)
@@ -472,29 +558,55 @@ Computes aquatic animal reliance as a share of total animal protein supply.
 ```{r build-sensitivity}
 build_sensitivity <- function(dir) {
 
-  supply_importance <- read_csv(
-    paste0(dir, "sensitivity/fao_aquatic_reliance_source.csv"),
-    show_col_types = FALSE
-  )
-
-  base <- supply_importance %>%
-    filter(year == 2019, habitat == "marine", method == "capture", food_group == "aquatic")
+  # Read in aquatic animal protein dominance data
+  aquatic_animal_protein_dominance <- read_csv(paste0(dir, "sensitivity/fao_aquatic_dominance_source.csv"), show_col_types = FALSE) %>%
+    filter(year == 2019, habitat == "marine", method == "capture", food_group == "aquatic") %>%
+    rename(consumer_iso3c = iso3c)
   
-  # Calculate reliance on foreign imported marine capture foods
-  foreign <- base %>%
+  # Calculate foreign sourced marine capture protein dominance
+  foreign_mc_protein_dom <- aquatic_animal_protein_dominance %>%
       filter(consumption_source == "foreign") %>%
-      select(iso3c, foreign_reliance_pct = prop_animal_protein)
+      select(consumer_iso3c, foreign_dominance_prop = prop_animal_protein)
   
-  # Calculate reiance on marine capture
-  mc <- base %>%
-      group_by(iso3c) %>%
-      summarise(mc_reliance_pct = sum(prop_animal_protein)) %>%
+  # Calculate domestic and foreign sourced marine capture protein dominance
+  mc_protein_dom <- aquatic_animal_protein_dominance %>%
+      group_by(consumer_iso3c) %>%
+      summarise(mc_dominance_prop = sum(prop_animal_protein)) %>%
       ungroup()
   
-  # combine foreign / marine capture reliance data
-  foreign_mc <- left_join(foreign, mc, by = "iso3c")
+  # Derive sensitivity measure. We scale sensitivity between 0 and 1, where
+  # foreign marine capture protein dominance and domestic/foreign marine capture
+  # protein dominance have an equal contribution to the measure.
+  sensitivity <- left_join(mc_protein_dom, foreign_mc_protein_dom, mc, by = "consumer_iso3c") %>%
+  # Scale values to be between 0 and 1 using min/max scaling
+    mutate(
+      across(
+        c(
+          mc_dominance_prop,
+          foreign_dominance_prop
+          ), ~
+          ( . - min(., na.rm = TRUE) ) /
+          ( max(., na.rm = TRUE) - min(., na.rm = TRUE) ),
+        .names = "{.col}_scaled")) %>%
+    # Give marine capture and foreign marine capture protein dominance
+    # equal weighting in the sens measure
+    mutate(
+      mc_dominance_prop_scaled = mc_dominance_prop_scaled * (1/2),
+      foreign_dominance_prop_scaled = foreign_dominance_prop_scaled * (1/2)
+      ) %>%
+    distinct(consumer_iso3c, .keep_all = TRUE) %>%
+    group_by(consumer_iso3c) %>%
+    mutate(
+      sens = sum(
+        mc_dominance_prop_scaled,
+        foreign_dominance_prop_scaled
+        )) %>%
+    filter(!is.na(sens)) %>%
+    select(consumer_iso3c, sens)
   
-  return(foreign_mc)
+  
+  # Return sensitivity
+  return(sensitivity)
 
 }
 ```
@@ -511,19 +623,179 @@ The `consuming_countries` argument (a vector of ISO3C codes) is passed in
 explicitly so this function has no hidden dependency on objects created in
 earlier steps.
 
+```{r build-adaptive-capacity-alt}
+# # Economic wealth ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# econwealth <- read_csv("../data/adaptive capacity/alternative/Economic wealth/API_NY.GDP.PCAP.CD_DS2_en_csv_v2_62374/API_NY.GDP.PCAP.CD_DS2_en_csv_v2_62374.csv",
+#          skip = 3) %>%
+#   select(iso3c = `Country Code`, gdp_percap = `2019`) %>%
+#   arrange(-gdp_percap)
+# 
+# # Equity ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# equity <- read_csv("../data/adaptive capacity/alternative/Equity/gini.csv") %>%
+#   select(iso3c, gini)
+# 
+# # Information and Skills ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# infoskills <- read_csv(
+#   "../data/adaptive capacity/alternative/Information and skills/API_SE.ADT.LITR.ZS_DS2_en_csv_v2_57608/API_SE.ADT.LITR.ZS_DS2_en_csv_v2_57608.csv",
+#   skip = 3
+# ) %>%
+#   pivot_longer(
+#     cols = matches("^\\d{4}$"),
+#     names_to = "year",
+#     values_to = "literacy_rate_pct"
+#   ) %>%
+#   filter(!is.na(literacy_rate_pct)) %>%
+#   group_by(`Country Code`) %>%
+#   slice_max(order_by = as.numeric(year), n = 1, with_ties = FALSE) %>%
+#   ungroup() %>%
+#   select(iso3c = `Country Code`, year, literacy_rate_pct)
+# 
+# # Infrastructure ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# infrastructure <- read_excel("../data/adaptive capacity/alternative/Infrastructure/API_SH_H2O_STA_HYGN_TO_en_excel.xlsx") %>%
+#   filter(Indicator_Name == "Percentage of people with access to basic sanitation services (globally)") %>%
+#   filter(Time_Period == 2019) %>%
+#   select(iso3c = Geography_Code, perc_pop_acc_to_sanit = Value)
+# 
+# # Institutions ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# institutions <- read_csv("../data/adaptive capacity/alternative/Institutions/API_GOV_WGI_GE_SC_DS2_en_csv_v2_60834/API_GOV_WGI_GE_SC_DS2_en_csv_v2_60834.csv",
+#          skip = 3) %>%
+#   select(iso3c = `Country Code`, gov_effectiveness = `2019`) %>%
+#   drop_na()
+# 
+# # Technology ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# technology <- read_csv("../data/adaptive capacity/alternative/Technology/API_GB.XPD.RSDV.GD.ZS_DS2_en_csv_v2_60185/API_GB.XPD.RSDV.GD.ZS_DS2_en_csv_v2_60185.csv", skip = 3) %>%
+#   pivot_longer(
+#     cols = matches("^\\d{4}$"),
+#     names_to = "year",
+#     values_to = "re_dev_expend"
+#   ) %>%
+#   filter(!is.na(re_dev_expend)) %>%
+#   group_by(`Country Code`) %>%
+#   slice_max(order_by = as.numeric(year), n = 1, with_ties = FALSE) %>%
+#   ungroup()  %>%
+#   select(iso3c = `Country Code`, year, re_dev_expend) %>%
+#   drop_na()
+# 
+# # Join data together━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 
+# econwealth %>%
+#   # left_join(equity, by = "iso3c") %>%
+#   # left_join(infoskills %>% select(-year), by = "iso3c") %>%
+#   left_join(infrastructure, by = "iso3c") %>%
+#   left_join(institutions, by = "iso3c") %>%
+#   left_join(technology %>% select(-year), by = "iso3c") %>%
+#   drop_na()
+# ```
+# 
+# 
+# ```{r build-adaptive-capacity}
+# build_adaptive_capacity <- function(dir, consuming_countries) {
+# 
+#   cc_df <- tibble(consumer_iso3c = consuming_countries, artis = 1)
+# 
+#   # country_coverage() returns the ARTIS countries that are missing from a
+#   # given AC dataset — useful for diagnosing coverage gaps
+#   country_coverage <- function(data, join_by) {
+#     full_join(cc_df, data %>% mutate(covered = 1), by = c("consumer_iso3c" = join_by)) %>%
+#       filter(is.na(covered), artis == 1) %>%
+#       pull(consumer_iso3c)
+#   }
+# 
+#   # --- Assets ---
+#   sanitation <- read_csv(paste0(dir, "adaptive capacity/assets/sanitation.csv"), show_col_types = FALSE) %>%
+#     filter(Indicator_Code == "SH_STA_BASS_ZS", Time_Period == 2019) %>%
+#     rename(sanitation = Value, consumer_iso3c = Geography_Code) %>%
+#     select(consumer_iso3c, sanitation)
+# 
+#   gdp <- read_csv(paste0(dir, "adaptive capacity/assets/gdp.csv"), show_col_types = FALSE) %>%
+#     select(consumer_iso3c = `Country Code`, gdp = `2019`) %>%
+#     filter(!is.na(gdp))
+# 
+#   trade_gdp <- read_csv(paste0(dir, "adaptive capacity/assets/trade_gdp.csv"), show_col_types = FALSE) %>%
+#     filter(`Indicator Code` == "NE.TRD.GNFS.ZS") %>%
+#     select(consumer_iso3c = `Country Code`, gdp_trade = `2019`) %>%
+#     filter(!is.na(gdp_trade))
+# 
+#   # --- Flexibility ---
+#   life_expectancy <- read_csv(
+#     paste0(dir, "adaptive capacity/flexibility/life_expectancy_at_birth.csv"),
+#     show_col_types = FALSE
+#   ) %>%
+#     filter(`Indicator Code` == "SP.DYN.LE00.IN") %>%
+#     select(consumer_iso3c = `Country Code`, life_expectancy = `2019`) %>%
+#     filter(!is.na(life_expectancy))
+# 
+#   supermarkets <- read_csv(
+#     paste0(dir, "adaptive capacity/flexibility/supermarkets_per_100000.csv"),
+#     show_col_types = FALSE
+#   ) %>%
+#     mutate(consumer_iso3c = countrycode(Region, origin = "country.name", destination = "iso3c")) %>%
+#     select(consumer_iso3c, supermarkets = `2019`) %>%
+#     filter(!is.na(supermarkets))
+# 
+#   total_labor   <- read_csv(paste0(dir, "adaptive capacity/flexibility/total_labor_force.csv"), show_col_types = FALSE)
+#   total_pop     <- read_csv(paste0(dir, "adaptive capacity/flexibility/total_population.csv"), show_col_types = FALSE) %>%
+#     select(consumer_iso3c = `Country Code`, total_pop_2019 = `2019`)
+# 
+#   prop_labor <- total_labor %>%
+#     left_join(total_pop, by = c("Country Code" = "consumer_iso3c")) %>%
+#     select(consumer_iso3c = `Country Code`, labor_2019 = `2019`, total_pop_2019) %>%
+#     mutate(prop_labor = labor_2019 / total_pop_2019) %>%
+#     filter(!is.na(prop_labor)) %>%
+#     select(consumer_iso3c, prop_labor)
+# 
+#   # --- Learning ---
+#   hci <- read_csv(paste0(dir, "adaptive capacity/learning/HCIData.csv"), show_col_types = FALSE) %>%
+#     filter(`Indicator Name` == "Human Capital Index (HCI) (scale 0-1)") %>%
+#     select(consumer_iso3c = `Country Code`, hci = `2018`) %>%
+#     filter(!is.na(hci))
+# 
+#   # --- Social organization ---
+#   gov_effectiveness <- read_csv(
+#     paste0(dir, "adaptive capacity/social organization/government_effectiveness_percentile.csv"),
+#     show_col_types = FALSE
+#   ) %>%
+#     filter(`Indicator ID` == "WB.WWGI.GE.PER.RNK") %>%
+#     select(consumer_iso3c = `Economy ISO3`, gov_effectiveness = `2019`) %>%
+#     filter(!is.na(gov_effectiveness))
+# 
+#   fsc <- read_csv(
+#     paste0(dir, "adaptive capacity/social organization/food-systems-dashboard-2025-03-04.csv"),
+#     show_col_types = FALSE
+#   ) %>%
+#     filter(`Start Year` == 2019 | `End Year` == 2019) %>%
+#     rename(fsc = Value, consumer_iso3c = ISO3) %>%
+#     select(consumer_iso3c, fsc)
+# 
+#   rol <- read_csv(
+#     paste0(dir, "adaptive capacity/social organization/WB-WWGI.csv"),
+#     show_col_types = FALSE
+#   ) %>%
+#     filter(Indicator == "Rule of Law: Percentile Rank") %>%
+#     select(consumer_iso3c = `Economy ISO3`, rol = `2019`)
+# 
+#   # Join all AC indicators
+#   gdp %>%
+#     left_join(trade_gdp,        by = "consumer_iso3c") %>%
+#     left_join(sanitation,       by = "consumer_iso3c") %>%
+#     left_join(supermarkets,     by = "consumer_iso3c") %>%
+#     left_join(life_expectancy,  by = "consumer_iso3c") %>%
+#     left_join(prop_labor,       by = "consumer_iso3c") %>%
+#     left_join(hci,              by = "consumer_iso3c") %>%
+#     left_join(gov_effectiveness, by = "consumer_iso3c") %>%
+#     left_join(fsc,              by = "consumer_iso3c") %>%
+#     left_join(rol,              by = "consumer_iso3c")
+# }
+```
+
+
 ```{r build-adaptive-capacity}
-build_adaptive_capacity <- function(dir, consuming_countries) {
+build_adaptive_capacity <- function(dir, consumption) {
 
-  cc_df <- tibble(consumer_iso3c = consuming_countries, artis = 1)
-
-  # country_coverage() returns the ARTIS countries that are missing from a
-  # given AC dataset — useful for diagnosing coverage gaps
-  country_coverage <- function(data, join_by) {
-    full_join(cc_df, data %>% mutate(covered = 1), by = c("consumer_iso3c" = join_by)) %>%
-      filter(is.na(covered), artis == 1) %>%
-      pull(consumer_iso3c)
-  }
-
+  ## Get the countries in ARTIS consumption so we can filter the adaptive
+  ## capacity measure to only include the ARTIS consuming countries
+  consuming_countries <- consumption %>% distinct(consumer_iso3c) %>% pull()
+  
   # --- Assets ---
   sanitation <- read_csv(paste0(dir, "adaptive capacity/assets/sanitation.csv"), show_col_types = FALSE) %>%
     filter(Indicator_Code == "SH_STA_BASS_ZS", Time_Period == 2019) %>%
@@ -597,9 +869,8 @@ build_adaptive_capacity <- function(dir, consuming_countries) {
     filter(Indicator == "Rule of Law: Percentile Rank") %>%
     select(consumer_iso3c = `Economy ISO3`, rol = `2019`)
 
-  # Join all AC indicators
-  gdp %>%
-    left_join(trade_gdp,        by = "consumer_iso3c") %>%
+  # Join all adaptive capacity variables
+  ac_vars <- left_join(gdp, trade_gdp,        by = "consumer_iso3c") %>%
     left_join(sanitation,       by = "consumer_iso3c") %>%
     left_join(supermarkets,     by = "consumer_iso3c") %>%
     left_join(life_expectancy,  by = "consumer_iso3c") %>%
@@ -608,6 +879,56 @@ build_adaptive_capacity <- function(dir, consuming_countries) {
     left_join(gov_effectiveness, by = "consumer_iso3c") %>%
     left_join(fsc,              by = "consumer_iso3c") %>%
     left_join(rol,              by = "consumer_iso3c")
+  
+  # Save adaptive capacity variable values (for sensitivity testing)
+  ## Create output directory if it doesn't already exist
+  output_dir <- paste0("../output/adaptive_capacity_vars/", num_species, "_species/")
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  
+  ## Write to .csv
+  write_csv(ac_vars, paste0(output_dir,"ac_vars_", portfolio, "_", averaging_type, "_", gap_filling_method, ".csv"))
+  
+  # Derive adaptive capacity. Adaptive capacity is an index between 0 and 2.
+  # To derive this, we make all the variables within adaptive capacity have
+  # an equal importance.
+  adaptive_capacity <- ac_vars %>%
+    mutate(
+      across(
+        c(gdp, gdp_trade, sanitation,
+          supermarkets, life_expectancy, prop_labor,
+          hci, gov_effectiveness,
+          fsc, rol), ~ 
+          ( . - min(., na.rm = TRUE) ) /
+          ( max(., na.rm = TRUE) - min(., na.rm = TRUE) ),
+        .names = "{.col}_scaled")) %>%
+    # Weight each AC variable within AC component
+    # (will add to 4 for country if each value is it's max value)
+    mutate(gdp_scaled = gdp_scaled * (1/3),
+           gdp_trade_scaled = gdp_trade_scaled * (1/3),
+           sanitation_scaled = sanitation_scaled * (1/3),
+           supermarkets_scaled = supermarkets_scaled * (1/3),
+           life_expectancy_scaled = life_expectancy_scaled * (1/3),
+           prop_labor_scaled = prop_labor_scaled * (1/3),
+           gov_effectiveness_scaled = gov_effectiveness_scaled * (1/3),
+           fsc_scaled = fsc_scaled * (1/3),
+           rol_scaled = rol_scaled * (1/3),
+           hci_scaled = hci * 1) %>%
+    distinct(consumer_iso3c, .keep_all = TRUE) %>%
+    group_by(consumer_iso3c) %>%
+    mutate(ac = sum(gdp_scaled, gdp_trade_scaled,
+                                   sanitation_scaled, supermarkets_scaled,
+                                   life_expectancy_scaled,
+                                   prop_labor_scaled,
+                                   hci_scaled,
+                                   gov_effectiveness_scaled,
+                                   fsc_scaled,
+                                   rol_scaled)) %>%
+    mutate(ac = ac * 0.5) %>%
+    select(consumer_iso3c, ac) %>%
+    filter(consumer_iso3c %in% consuming_countries)
+  
+  # Return adaptive capacity
+  return(adaptive_capacity)
 }
 ```
 
@@ -627,6 +948,7 @@ build_e_s_ac_data <- function(portfolio,
                               averaging_type,
                               num_species) {
 
+  # Print initial progress to console
   cat(sprintf("\n--- Building E/S/AC data: %s portfolio ---\n", portfolio))
   cat(sprintf("%s gap filling, %s averaging; %d minimum species\n", gap_filling_method, averaging_type, num_species))
 
@@ -636,7 +958,7 @@ build_e_s_ac_data <- function(portfolio,
   # Step 2 - Preprocess SeaAroundUs catch projection data
   mcp_sovereign <- preprocess_catch_projection_data(dir = dir)
   
-  # Step 3 - Build exposure
+  # Step 3 - Derive exposure
   exposure     <- build_exposure(
     dir,
     portfolio,
@@ -647,65 +969,52 @@ build_e_s_ac_data <- function(portfolio,
     mcp_sovereign = mcp_sovereign
     )
   
-  # Step 4 - Build sensitivity
+  # Step 4 - Derive sensitivity
   sensitivity  <- build_sensitivity(dir)
 
-  # Step 5 - Build adaptive capacity
-  adaptive_cap <- build_adaptive_capacity(
-    dir,
-    consuming_countries = exposure %>%
-      distinct(consumer_iso3c) %>%
-      pull()
-    )
+  # Step 5 - Derive adaptive capacity
+  adaptive_capacity <- build_adaptive_capacity(dir, consumption)
 
-  # Step 6 - Combine exposure, sensitivity, and adaptive capacity into one
-  # dataset
-  e_s_ac <- adaptive_cap %>%
-    right_join(sensitivity,  by = c("consumer_iso3c" = "iso3c")) %>%
-    left_join(exposure,      by = "consumer_iso3c")
+  # Step 6 - Combine exposure, sensitivity, and adaptive capacity into one dataset
+  e_s_ac <- left_join(exposure, sensitivity, by = c("consumer_iso3c")) %>%
+    left_join(adaptive_capacity, by = "consumer_iso3c") %>%
+    relocate(scenario, .after = "ac")
   
-  # Determine output directory
+  # Step 7 - Write exposure, sensitivity, and adaptive capacity dataset to .csv
+  
+  ## Set output directory
   if (gap_filling_method == "bayesian") {
     
-    output_dir <- file.path(
-      "../output/e_s_ac",
-      paste0(assumed_sd, "_sd")
+    output_dir <- file.path("../output/e_s_ac", paste0(assumed_sd, "_sd")
     )
     
   } else {
     
-    output_dir <- file.path(
-      "../output/e_s_ac",
-      paste0(num_species, "_species")
+    output_dir <- file.path("../output/e_s_ac", paste0(num_species, "_species")
     )
   }
   
-  # Create directory if it doesn't already exist
-  dir.create(
-    output_dir,
-    recursive = TRUE,
-    showWarnings = FALSE
-  )
+  ## Create directory if it doesn't already exist
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   
-  # Construct output file path
-  out_path <- file.path(
-    output_dir,
-    paste0(
-      "e_s_ac_",
-      portfolio, "_",
-      if (gap_filling_method != "none") paste0(averaging_type, "_") else "",
-      gap_filling_method,
-      "_gapfill.csv"
-    )
-  )
+  ## Set file name
   
-  # Write E/S/AC dataset to csv
-  write_csv(e_s_ac, out_path)
+  ## Set modifier for file name
+  if (gap_filling_method != "none") {
+    modifier <- paste0(averaging_type, "_")
+  } else {
+    modifier <- ""
+  }
   
-  # Return message to console
+  file_name <- paste0("/e_s_ac_", portfolio, "_", modifier, gap_filling_method,"_gapfill.csv")
+  
+  ## Write E/S/AC dataset to csv
+  write_csv(e_s_ac, paste0(output_dir, file_name))
+  
+  ## Return message to console
   cat(sprintf("✅ Saved %s\n", out_path))
 
-  # Return E/S/AC dataset from function
+  ## Return E/S/AC dataset from function
   return(e_s_ac)
 }
 ```
@@ -718,13 +1027,9 @@ build_e_s_ac_data <- function(portfolio,
 calculate_vulnerability <- function(
     portfolio = c("foreign_portfolio", "total_portfolio"),
     dir,
-    gap_filling_method = c(
-      "none", "region", "realm", "thorough",
-      "hierarchical", "diagonal", "bayesian"
-      ),
+    gap_filling_method = c("none", "region", "realm", "thorough", "hierarchical", "diagonal", "bayesian"),
     averaging_type = c("unweighted", "weighted", "none"),
-    num_species,
-    drop_na = TRUE) {
+    num_species) {
   
   # Ensure user inputs match the arguments of function to limit user input
   portfolio <- match.arg(portfolio)
@@ -749,11 +1054,16 @@ calculate_vulnerability <- function(
     )
   )
   
-  # Check if exposure, sensitivity, and adaptive capacity data already exists
+  # Read in exposure/sensitivity/adaptive capacity data if file already exists,
+  # otherwise derive it.
   if(file.exists(out_path)) {
     
     # Read e_s_ac
-    cat("📄 Exposure, sensitivity, and adaptive capacity (E/S/AC) data already exists for this parameterization. Skipping E/S/AC derivation and proceeding with calculating vulnerability.\n")
+    cat(
+      "📄 Exposure, sensitivity, and adaptive capacity (E/S/AC) data already ",
+      "exists for this parameterization. Skipping E/S/AC derivation and ",
+      "proceeding with calculating vulnerability.\n"
+    )
     e_s_ac <- read_csv(out_path)
     
   } else {
@@ -768,115 +1078,13 @@ calculate_vulnerability <- function(
     
   }
   
-  
-  # Adaptive capacity
-  
-  ## the `build_e_s_ac_data()` function returns a vector of all the adaptive
-  ## capacity variables for a country – here, we want to combine them into one
-  ## adaptive capacity measure that can be used in
-  ## the IPCC's vulnerability formula
-  
-  ### Here, there are four components in adaptive capacity:
-  ### learning, flexibility, assets, and social organization.
-  ### We give them equal importance (i.e., 25%) contribution to the adaptive
-  ### capacity. Each of the variables within a component have an equal
-  ### contribution to their respective component.
-  
-  # Calculate adaptive capacity
-  adaptive_capacity_calcs <- e_s_ac %>%
-    # Scale adaptive capacity variables using min/max scaling
-    mutate(
-      across(
-        c(gdp, gdp_trade, sanitation,
-          supermarkets, life_expectancy, prop_labor,
-          hci, gov_effectiveness,
-          fsc, rol), ~ 
-          ( . - min(., na.rm = TRUE) ) /
-          ( max(., na.rm = TRUE) - min(., na.rm = TRUE) ),
-        .names = "{.col}_scaled")) %>%
-    # Weight each AC variable within AC component
-    # (will add to 4 for country if each value is it's max value)
-    mutate(gdp_scaled = gdp_scaled * (1/3),
-           gdp_trade_scaled = gdp_trade_scaled * (1/3),
-           sanitation_scaled = sanitation_scaled * (1/3),
-           supermarkets_scaled = supermarkets_scaled * (1/3),
-           life_expectancy_scaled = life_expectancy_scaled * (1/3),
-           prop_labor_scaled = prop_labor_scaled * (1/3),
-           gov_effectiveness_scaled = gov_effectiveness_scaled * (1/3),
-           fsc_scaled = fsc_scaled * (1/3),
-           rol_scaled = rol_scaled * (1/3),
-           hci_scaled = hci * 1) %>%
-    distinct(consumer_iso3c, .keep_all = TRUE) %>%
-    group_by(consumer_iso3c) %>%
-    mutate(adaptive_capacity = sum(gdp_scaled, gdp_trade_scaled,
-                                   sanitation_scaled, supermarkets_scaled,
-                                   life_expectancy_scaled,
-                                   prop_labor_scaled,
-                                   hci_scaled,
-                                   gov_effectiveness_scaled,
-                                   fsc_scaled,
-                                   rol_scaled)) %>%
-    mutate(adaptive_capacity = adaptive_capacity * 0.5) %>% # Divide by two, meaning max value would now = two, which would nullify max level expsorue + sensitivity
-    { if (drop_na == TRUE) filter(., !is.na(adaptive_capacity)) else . } %>%
-    select(consumer_iso3c, adaptive_capacity)
-  
-  # Calculate sensitivity (i.e., combine reliance on foreign sources
-  #                        & reliance on marine capture)
-  sensitivity_calcs <- e_s_ac %>%
-    mutate(
-      # Scale sensitivity capacity variables using min/max scaling
-      across(
-        c(
-          mc_reliance_pct,
-          foreign_reliance_pct
-          ), ~
-          ( . - min(., na.rm = TRUE) ) /
-          ( max(., na.rm = TRUE) - min(., na.rm = TRUE) ),
-        .names = "{.col}_scaled")) %>% # scale variables using min/max scaling
-    # Weight each sensitivity variable
-    # (will add to 1 for country if each value is it's max value)
-    mutate(mc_reliance_pct_scaled = mc_reliance_pct_scaled * (1/2),
-           foreign_reliance_pct_scaled = foreign_reliance_pct_scaled * (1/2)) %>%
-    distinct(consumer_iso3c, .keep_all = TRUE) %>%
-    group_by(consumer_iso3c) %>%
-    mutate(
-      sensitivity = sum(
-        mc_reliance_pct_scaled,
-        foreign_reliance_pct_scaled
-        )) %>%
-    filter(!is.na(sensitivity)) %>%
-    select(consumer_iso3c, sensitivity)
-  
-  
-  # Calculate vulnerability following the IPCC formula
-  # (vulnerability = Exposure + vulnerability - Adaptive Capacity)
-  vulnerability <- left_join(
-    e_s_ac %>%
-      filter(scenario == "ssp126"),
-    adaptive_capacity_calcs,
-    by = "consumer_iso3c"
-    ) %>%
-    left_join(sensitivity_calcs, by = "consumer_iso3c") %>%
-    # If use input is to remove NA's, this removes countries with missing
-    # adaptive capacity data, otherwise keep
-    { if (drop_na == TRUE) filter(., !is.na(adaptive_capacity)) else . } %>%
-    # Scale exposure data using min/max scaling so values are between 0 and 1
-    mutate(
-      exposure =
-        (delta_cons_weight - min(delta_cons_weight, na.rm = TRUE) ) /
-        (max(delta_cons_weight, na.rm = TRUE) - min(delta_cons_weight,
-                                              na.rm = TRUE)),
-      exposure = -exposure + 1
-      ) %>%
-    group_by(consumer_iso3c) %>%
-    select(consumer_iso3c, exposure, sensitivity, adaptive_capacity) %>%
-    # Calculate vulnerability
-    mutate(vulnerability = (exposure + sensitivity) - adaptive_capacity)
-  
-  # Final cleaning
-  vulnerability <- vulnerability %>%
-    add_region(col = "consumer_iso3c", region.col.name = "region") %>%
-    arrange(region, .after = "consumer_iso3c")
+  # Calculate vulnerability 
+  vulnerability <- e_s_ac %>%
+    mutate(vuln = case_when(
+      !is.na(ac) ~ exp + sens - ac,
+       is.na(ac) ~ exp + sens
+    )) %>%
+    add_region(col = "consumer_iso3c", region.col.name = "region")
   
   # Save vulnerability to file
   # Create directory if it doesn't already exist
