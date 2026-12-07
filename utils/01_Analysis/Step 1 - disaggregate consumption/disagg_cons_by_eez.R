@@ -60,7 +60,7 @@ disagg_cons_by_eez <- function() {
     # Clean SAU production EEZ -------------------------------------------------
     # original code from https://github.com/Seafood-Globalization-Lab/artis-dwf/blob/country-profiles/scripts/functions.R
     
-    # source("../utils/01_Analysis/standardize_sau_eez.R")
+    source("../utils/01_Analysis/Step 1 - disaggregate consumption/standardize_sau_eez.R")
     
     prod_sau_eez <- prod_sau_std %>%
       
@@ -88,7 +88,7 @@ disagg_cons_by_eez <- function() {
           warn = FALSE # turn off warning "! Some values were not matched unambiguously: [...]"
         )
       ) %>%
-      # If NA use eez_1 text
+      # If NA, use eez_1 text
       mutate(
         eez_iso3c = case_when(
           is.na(eez_iso3c) ~ countrycode(
@@ -100,7 +100,7 @@ disagg_cons_by_eez <- function() {
           .default = eez_iso3c # use existing value is !is.na()
         )
       ) %>%
-      # if still NA use eez_2 text
+      # if still NA, use eez_2 text
       mutate(
         eez_iso3c = case_when(
           is.na(eez_iso3c) ~ countrycode(
@@ -112,7 +112,13 @@ disagg_cons_by_eez <- function() {
           .default = eez_iso3c
         )
       ) %>%
-      
+      # if still NA, standardize by country name. This will fix "US Virgin Isl."
+      mutate(
+        eez_iso3c = case_when(
+          eez == "US Virgin Isl." ~ "USA",
+          .default = eez_iso3c
+          )
+        ) %>%
       # use cleaned ISO3c codes to generate standard country name column
       mutate(
         eez_name = countrycode(
@@ -196,7 +202,7 @@ disagg_cons_by_eez <- function() {
       # apart by the number of catch eez from prod_sau_props - essentially assigning a
       # probability a product was caught in a specific eez.
       mutate(live_weight_t = consumption_live_t * prop_by_eez, 
-             consumption_percap_live_kg = consumption_percap_live_kg * prop_by_eez) %>%
+             consumption_percap_live_kg = consumption_percap_live_kg_capped * prop_by_eez) %>%
       group_by(
         year,
         eez_iso3c,
@@ -210,15 +216,15 @@ disagg_cons_by_eez <- function() {
         dwf
       ) %>%
       summarise(live_weight_t = sum(live_weight_t), .groups = "keep", 
-                consumption_percap_live_kg = sum(consumption_percap_live_kg))
+                consumption_percap_live_kg = sum(consumption_percap_live_kg)) %>%
+      ungroup()
     
-    # FIXIT: think about whether we want just direct human consumption or to also includ fishmeal
-    #FIXIT: get rid of everything other than source_country_iso3c
+    # FIXIT: think about whether we want just direct human consumption or to also include fishmeal
     consumption_eez_human <- consumption_eez %>%
       filter(end_use == "direct human consumption") %>%
       select(-end_use) %>%
       rename(producer_iso3c = source_country_iso3c) %>%
-      ungroup()
+      filter(consumer_iso3c != "NEI")
     
     # Write consumption data to .parquet
     write_parquet(consumption_eez_human, "../data/miscellaneous/consumption.parquet")
