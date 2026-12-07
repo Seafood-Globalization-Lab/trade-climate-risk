@@ -171,7 +171,18 @@ preprocess_catch_projection_data <- function(dir) {
              ssp585 = ssp585 * prop_prod) %>%
       group_by(taxon_name, eez_iso3c) %>%
       summarize(ssp126 = sum(ssp126),
-                ssp585 = sum(ssp585))
+                ssp585 = sum(ssp585)) %>%
+      # Truncate catch projections to -100% if less than -100%
+      # and 100% if greater than 100%
+      mutate(
+        ssp126 = case_when(
+        ssp126 < -100 ~ -100,
+        TRUE ~ ssp126
+        ),
+        ssp585 = case_when(
+          ssp585 < -100 ~ -100,
+          TRUE ~ ssp585
+          ))
     
     # Write catch projection data to .parquet
     write_parquet(mcp_sovereign, "../data/exposure/mcp_sovereign.parquet")
